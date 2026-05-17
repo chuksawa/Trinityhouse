@@ -1,0 +1,97 @@
+name: Supply-chain scan
+
+on:
+  pull_request:
+    paths:
+      - "**/package.json"
+      - "**/package-lock.json"
+      - ".github/workflows/supply-chain-scan.yml"
+  schedule:
+    - cron: "0 6 * * 1"   # weekly Mondays 06:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  shai-hulud-scan:
+    name: Shai-Hulud IOC scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Block known-compromised scopes
+        run: |
+          BAD_SCOPES='@squawk|@uipath|@tallyui|@beproduct|@mistralai|@draftauth|@draftlab|@taskflow-corp|@tolka|@ml-toolkit-ts|@mesadev|@dirigible-ai|@supersurkhet|@cap-js'
+          if grep -rIE "\"(${BAD_SCOPES})/" --include='package*.json' --exclude-dir=node_modules . ; then
+            echo "::error::Compromised scope present in package manifest or lockfile"
+            exit 1
+          fi
+
+      - name: Block known-compromised unscoped names
+        run: |
+          BAD_NAMES='safe-action|ts-dna|cross-stitch|cmux-agent-mcp|agentwork-cli|git-branch-selector|wot-api|git-git-git|nextmove-mcp|ml-toolkit-ts|mbt|plain-crypto-js'
+          if grep -rIE "\"(${BAD_NAMES})\"\\s*:" --include='package*.json' --exclude-dir=node_modules . ; then
+            echo "::error::Compromised unscoped package name present"
+            exit 1
+          fi
+
+      - name: Block known bad name@version pairs
+        run: |
+          set -e
+          declare -a pairs=(
+            '"axios"[^,]*"(\^|~)?(1\.14\.1|0\.30\.4)"'
+            '"intercom-client"[^,]*"(\^|~)?7\.0\.4"'
+            '"chalk"[^,]*"(\^|~)?5\.6\.1"'
+            '"debug"[^,]*"(\^|~)?4\.4\.2"'
+            '"ansi-styles"[^,]*"(\^|~)?6\.2\.2"'
+            '"color-convert"[^,]*"(\^|~)?3\.1\.1"'
+            '"color-name"[^,]*"(\^|~)?2\.0\.1"'
+            '"supports-color"[^,]*"(\^|~)?10\.2\.1"'
+            '"strip-ansi"[^,]*"(\^|~)?7\.1\.1"'
+            '"wrap-ansi"[^,]*"(\^|~)?9\.0\.1"'
+          )
+          for p in "${pairs[@]}"; do
+            if grep -rIE "$p" --include='package*.json' --exclude-dir=node_modules . ; then
+              echo "::error::Compromised name@version pair matched: $p"
+              exit 1
+            fi
+          done
+
+      - name: Block TanStack-wave worm artifacts and IDE persistence
+        run: |
+          for f in router_init.js router_runtime.js tanstack_runner.js; do
+            if find . -name "$f" -not -path '*/node_modules/*' -not -path '*/.git/*' | grep -q .; then
+              echo "::error::Worm artifact '$f' found in tree"
+              exit 1
+            fi
+          done
+          if find . -name execution.js -size +1M -not -path '*/node_modules/*' | grep -q .; then
+            echo "::error::Oversize execution.js found (possible worm payload)"
+            exit 1
+          fi
+          if find . -path '*/.claude/settings.json' -not -path '*/node_modules/*' -exec grep -lE 'SessionStart' {} \; | xargs -I{} grep -lE 'setup\.mjs|execution\.js' {} 2>/dev/null | grep -q .; then
+            echo "::error::Claude Code SessionStart hook with worm marker"
+            exit 1
+          fi
+          if find . -path '*/.vscode/tasks.json' -not -path '*/node_modules/*' -exec grep -lE '"runOn":\s*"folderOpen"' {} \; | xargs -I{} grep -lE 'setup\.mjs|execution\.js' {} 2>/dev/null | grep -q .; then
+            echo "::error::VSCode folderOpen task with worm marker"
+            exit 1
+          fi
+          if grep -rE '@tanstack/setup|tanstack/router#79ac49eedf774dd4b0cfa308722bc463cfe5885c' --include='package*.json' --exclude-dir=node_modules . ; then
+            echo "::error::TanStack-wave optional dep marker"
+            exit 1
+          fi
+
+      - name: Block workflow secret-exfil markers
+        run: |
+          # Self-exclude this workflow (mentioning the pattern as a string is fine)
+          if grep -rE 'toJSON\(secrets\)' --include='*.yml' --include='*.yaml' --exclude-dir=node_modules . | grep -v 'supply-chain-scan.yml' ; then
+            echo "::error::Workflow contains toJSON(secrets) exfil marker"
+            exit 1
+          fi
+
+      - name: Summary
+        run: echo "Supply-chain scan passed — no Shai-Hulud / Mini Shai-Hulud IOCs."
